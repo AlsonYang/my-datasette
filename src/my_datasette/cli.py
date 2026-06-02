@@ -1,7 +1,7 @@
 """my-datasette — ad-hoc datasette viewer for data files.
 
 Converts parquet / csv / tsv / json / ndjson into a throwaway SQLite db (in a
-mktemp dir) with DuckDB, then serves it with datasette. Foreground by default
+temporary directory) with DuckDB, then serves it with datasette. Foreground by default
 (Ctrl-C quits and deletes the temp db); ``-d/--detach`` backgrounds it and
 returns the URL so several can run at once, stopped with ``my-datasette stop``.
 
@@ -68,24 +68,59 @@ def pid_alive(pid: int) -> bool:
 
 
 def remove_tmpdir(directory: str) -> None:
-    """Delete a temp dir, but only if it looks like one of ours (safety)."""
+    """Delete a temp dir, but only if it's one of ours under the temp root.
+
+    Guards against a corrupt/hostile registry entry pointing rmtree at an
+    arbitrary directory: the path must both be named ``my-datasette.*`` and live
+    under the system temp root (where ``tempfile.mkdtemp`` created it).
+    """
     path = Path(directory)
-    if path.is_dir() and path.name.startswith("my-datasette."):
-        shutil.rmtree(path, ignore_errors=True)
+    if not path.is_dir() or not path.name.startswith("my-datasette."):
+        return
+    try:
+        path.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
+    except ValueError:
+        return  # outside the temp root — refuse to delete
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _iter_instances():
+    """Yield ``(info_path, data, pid, port)`` for each registry file.
+
+    Files that can't be read or parsed are skipped (not deleted) so a single
+    corrupt/partial ``.info`` can't abort `list`/`stop` for everything else.
+    """
+    for info in sorted(REG_DIR.glob("*.info")):
+        try:
+            data = read_info(info)
+            pid = int(data.get("pid") or 0)
+            port = int(data.get("port") or 0)
+        except (OSError, ValueError):
+            continue
+        yield info, data, pid, port
 
 
 # --------------------------------------------------------------------------- #
 # conversion helpers
 # --------------------------------------------------------------------------- #
-def reader_for(abs_path: str) -> str:
+def reader_for(abs_path: str) -> tuple[str, list[str]]:
+    """Return ``(sql_fragment, params)`` for reading the file.
+
+    The path is bound as a query parameter (``?``) rather than interpolated into
+    the SQL string, so paths containing quotes or other SQL metacharacters can't
+    break or inject the statement.
+    """
     ext = Path(abs_path).suffix.lower().lstrip(".")
     if ext in ("parquet", "pq"):
-        return f"read_parquet('{abs_path}')"
+        return "read_parquet(?)", [abs_path]
     if ext in ("csv", "tsv", "txt"):
-        return f"read_csv_auto('{abs_path}')"
+        return "read_csv_auto(?)", [abs_path]
     if ext in ("json", "ndjson", "jsonl"):
-        return f"read_json_auto('{abs_path}', maximum_object_size={JSON_OBJECT_CAP})"
-    return f"'{abs_path}'"  # let DuckDB sniff
+        return f"read_json_auto(?, maximum_object_size={JSON_OBJECT_CAP})", [abs_path]
+    # Unknown extension: fall back to DuckDB's replacement scan, which needs a
+    # string literal (no parameter). Escape single quotes so the path still
+    # can't break out of the literal.
+    return "'" + abs_path.replace("'", "''") + "'", []
 
 
 def table_for(file_path: str) -> str:
@@ -117,6 +152,11 @@ def is_nested(col_type: str) -> bool:
     return bool(re.search(r"STRUCT|MAP|\[\]", col_type))
 
 
+def quote_ident(name: str) -> str:
+    """Double-quote a SQL identifier, escaping any embedded double quotes."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def build_db(files: list[Path], db_path: str, tmpdir: str) -> str:
     """Load every file into one SQLite db. Returns comma-joined table names.
 
@@ -124,7 +164,8 @@ def build_db(files: list[Path], db_path: str, tmpdir: str) -> str:
     """
     con = duckdb.connect()
     con.execute("INSTALL sqlite; LOAD sqlite;")
-    con.execute(f"ATTACH '{db_path}' AS sq (TYPE sqlite);")
+    db_literal = db_path.replace("'", "''")  # escape for the SQL string literal
+    con.execute(f"ATTACH '{db_literal}' AS sq (TYPE sqlite);")
 
     tables: list[str] = []
     for f in files:
@@ -132,12 +173,12 @@ def build_db(files: list[Path], db_path: str, tmpdir: str) -> str:
             err(f"my-datasette: no such file: {f}")
             raise typer.Exit(1)
         abs_path = str(f.resolve())
-        reader = reader_for(abs_path)
+        reader, params = reader_for(abs_path)
         table = table_for(str(f))
 
         # Introspect schema first; a cryptic reader error becomes a clear one.
         try:
-            schema = con.execute(f"DESCRIBE SELECT * FROM {reader}").fetchall()
+            schema = con.execute(f"DESCRIBE SELECT * FROM {reader}", params).fetchall()
         except duckdb.Error as exc:
             err(f"my-datasette: could not read '{f}' as a table.")
             for line in str(exc).splitlines():
@@ -163,15 +204,16 @@ def build_db(files: list[Path], db_path: str, tmpdir: str) -> str:
         # JSON-cast nested columns so they render readably in datasette.
         cols = []
         for name, col_type, *_ in schema:
+            ident = quote_ident(name)
             if is_nested(col_type):
-                cols.append(f'to_json("{name}") AS "{name}"')
+                cols.append(f"to_json({ident}) AS {ident}")
             else:
-                cols.append(f'"{name}"')
+                cols.append(ident)
         select_list = ", ".join(cols) if cols else "*"
 
         err(f'my-datasette: loading {f} -> table "{table}"')
         con.execute(
-            f"CREATE TABLE sq.{table} AS SELECT {select_list} FROM {reader};"
+            f"CREATE TABLE sq.{table} AS SELECT {select_list} FROM {reader};", params
         )
         tables.append(table)
 
@@ -291,11 +333,9 @@ def list_cmd() -> None:
     """List running instances (address + tables)."""
     REG_DIR.mkdir(parents=True, exist_ok=True)
     any_alive = False
-    for info in sorted(REG_DIR.glob("*.info")):
-        data = read_info(info)
-        pid = int(data.get("pid") or 0)
+    for info, data, pid, port in _iter_instances():
         if pid_alive(pid):
-            typer.echo(f"  http://127.0.0.1:{data['port']:<5}  {data.get('tables', '')}")
+            typer.echo(f"  http://127.0.0.1:{port:<5}  {data.get('tables', '')}")
             any_alive = True
         else:
             remove_tmpdir(str(Path(data.get("db", "")).parent))
@@ -309,20 +349,20 @@ def stop(target: str = typer.Argument(..., help="Port number, or 'all'.")) -> No
     """Stop one instance (by port) or all of them, cleaning up temp dbs."""
     REG_DIR.mkdir(parents=True, exist_ok=True)
     stopped = False
-    for info in sorted(REG_DIR.glob("*.info")):
-        data = read_info(info)
-        port = data.get("port", "")
-        if target == "all" or target == port:
-            pid = int(data.get("pid") or 0)
-            if pid_alive(pid):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            remove_tmpdir(str(Path(data.get("db", "")).parent))
-            info.unlink(missing_ok=True)
-            typer.echo(f"my-datasette: stopped port {port} ({data.get('tables', '')})")
-            stopped = True
+    for info, data, pid, port in _iter_instances():
+        if target != "all" and target != str(port):
+            continue
+        # Only signal if something is actually serving on the recorded port —
+        # avoids killing an unrelated process that recycled this PID.
+        if pid_alive(pid) and port_listening(port):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        remove_tmpdir(str(Path(data.get("db", "")).parent))
+        info.unlink(missing_ok=True)
+        typer.echo(f"my-datasette: stopped port {port} ({data.get('tables', '')})")
+        stopped = True
     if not stopped:
         typer.echo(f"my-datasette: nothing to stop for '{target}'")
 

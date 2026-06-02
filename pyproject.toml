@@ -1,6 +1,6 @@
 [project]
 name = "my-datasette"
-version = "0.1.0"
+version = "0.1.1"
 description = "Ad-hoc datasette viewer for data files — convert parquet/csv/json to SQLite with DuckDB and serve it."
 readme = "README.md"
 authors = [

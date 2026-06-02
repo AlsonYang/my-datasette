@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import socket
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import duckdb
@@ -45,11 +46,35 @@ def test_table_for(name, expected):
     ],
 )
 def test_reader_for(path, contains):
-    assert contains in cli.reader_for(path)
+    sql, _params = cli.reader_for(path)
+    assert contains in sql
 
 
 def test_reader_for_json_has_object_cap():
-    assert "maximum_object_size=268435456" in cli.reader_for("/x/a.json")
+    sql, _params = cli.reader_for("/x/a.json")
+    assert "maximum_object_size=268435456" in sql
+
+
+def test_reader_for_binds_path_as_param():
+    # Path goes through a bound parameter, not string interpolation.
+    sql, params = cli.reader_for("/weird/o'brien.parquet")
+    assert sql == "read_parquet(?)"
+    assert params == ["/weird/o'brien.parquet"]
+
+
+def test_reader_for_unknown_ext_escapes_quotes():
+    # Replacement-scan fallback can't bind a param, so quotes must be escaped.
+    sql, params = cli.reader_for("/weird/o'brien.data")
+    assert sql == "'/weird/o''brien.data'"
+    assert params == []
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [("col", '"col"'), ('a"b', '"a""b"'), ("x);DROP", '"x);DROP"')],
+)
+def test_quote_ident(name, expected):
+    assert cli.quote_ident(name) == expected
 
 
 @pytest.mark.parametrize(
@@ -73,15 +98,34 @@ def test_registry_roundtrip(tmp_path):
     assert data == {"port": "8001", "pid": "4242", "db": "/tmp/x/view.db", "tables": "a,b"}
 
 
-def test_remove_tmpdir_only_touches_ours(tmp_path):
-    ours = tmp_path / "my-datasette.abc"
+def test_remove_tmpdir_guards(tmp_path, monkeypatch):
+    temp_root = tmp_path / "temproot"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_root))
+
+    ours = temp_root / "my-datasette.abc"
     ours.mkdir()
-    other = tmp_path / "important"
-    other.mkdir()
-    cli.remove_tmpdir(str(ours))
-    cli.remove_tmpdir(str(other))
+    wrong_name = temp_root / "important"
+    wrong_name.mkdir()
+    outside = tmp_path / "my-datasette.evil"  # right name but NOT under temp root
+    outside.mkdir()
+
+    cli.remove_tmpdir(str(ours))        # matching + under root -> deleted
+    cli.remove_tmpdir(str(wrong_name))  # under root, wrong name -> kept
+    cli.remove_tmpdir(str(outside))     # right name, outside root -> kept
+
     assert not ours.exists()
-    assert other.exists()  # guard refuses non-matching dirs
+    assert wrong_name.exists()
+    assert outside.exists()
+
+
+def test_iter_instances_skips_malformed(tmp_path, monkeypatch):
+    # One corrupt .info must not abort iteration over the rest.
+    monkeypatch.setattr(cli, "REG_DIR", tmp_path)
+    (tmp_path / "8001.info").write_text("port='8001'\npid='123'\ndb='/x'\ntables='a'\n")
+    (tmp_path / "8002.info").write_text("port='8002'\npid='notanint'\ndb='/y'\ntables='b'\n")
+    ports = sorted(port for _info, _data, _pid, port in cli._iter_instances())
+    assert ports == [8001]  # malformed 8002 skipped, 8001 still yielded
 
 
 def test_pick_port_skips_taken():
@@ -112,6 +156,19 @@ def test_build_db_converts_and_json_casts(tmp_path):
     # nested column is stored as JSON text
     val = con.execute("SELECT preview_data FROM sample").fetchone()[0]
     assert val.startswith("{") and '"turns"' in val
+
+
+def test_build_db_handles_hostile_identifiers(tmp_path):
+    # A column name with quotes/semicolons must be quoted through, not injected.
+    src = tmp_path / "weird.parquet"
+    duckdb.connect().execute(
+        f'''COPY (SELECT 1 AS "we""ird; id") TO '{src}' (FORMAT parquet)'''
+    )
+    db = tmp_path / "view.db"
+    cli.build_db([src], str(db), str(tmp_path))
+    con = sqlite3.connect(db)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(weird)")]
+    assert cols == ['we"ird; id']
 
 
 def test_build_db_rejects_keyed_object_json(tmp_path):
